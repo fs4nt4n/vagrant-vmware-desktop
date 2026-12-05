@@ -5,6 +5,9 @@
 - Support VMware Workstation 26 on Windows: detect the 64-bit registry view used by
   the installation and network configuration, and use the correct SYSTEM home
   directory for the 64-bit vmrest executable
+- Do not reject DHCP leases for a MAC when multiple active leases share the same
+  address (guest renamed itself, e.g. via `config.vm.hostname`); previously Vagrant
+  waited forever for the guest address
 - Fix SYSTEM user detection on Windows so the vmrest configuration is written where
   a 32-bit vmrest executable reads it (vmrest previously failed to start)
 

@@ -1,0 +1,116 @@
+# Fork-only release of the Vagrant VMware Utility Windows installer.
+#
+# Push a tag named fork-utility-vX.Y.Z (e.g. fork-utility-v1.0.25) to build the
+# utility, package the MSI with WiX 3 and create a DRAFT GitHub release with the
+# MSI, the bare executable and SHA256SUMS. The draft is published by hand after
+# review. Never runs in hashicorp/vagrant-vmware-desktop.
+name: Fork utility release (Windows MSI)
+
+on:
+  push:
+    tags:
+      - 'fork-utility-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Go tests (Linux) and cross builds
+    if: github.repository != 'hashicorp/vagrant-vmware-desktop'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Code Checkout
+        uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+      - name: Setup Go
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef32 # v5.0.2
+        with:
+          go-version-file: go.mod
+      - name: Unit tests
+        run: go test ./go_src/vagrant-vmware-utility/...
+      - name: Cross builds
+        run: |
+          for t in linux/amd64 darwin/amd64 darwin/arm64 windows/amd64; do
+            echo "building $t"
+            CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build -o /dev/null ./go_src/vagrant-vmware-utility
+          done
+
+  msi:
+    name: Windows MSI
+    needs: test
+    if: github.repository != 'hashicorp/vagrant-vmware-desktop'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Code Checkout
+        uses: actions/checkout@692973e3d937129bcbf40652eb9f2f61becf3332 # v4.1.7
+      - name: Setup Go
+        uses: actions/setup-go@0a12ed9d6a96ab950c8f026ed9f722fe0da7ef32 # v5.0.2
+        with:
+          go-version-file: go.mod
+      - name: Determine version
+        id: ver
+        shell: pwsh
+        run: |
+          $ref = "${{ github.ref_name }}"
+          if ($ref -match '^fork-utility-v(\d+\.\d+\.\d+)$') { $v = $Matches[1] }
+          else { $v = (Select-String -Path go_src/vagrant-vmware-utility/version/version.go -Pattern 'VERSION = "([^"]+)"').Matches[0].Groups[1].Value }
+          $src = (Select-String -Path go_src/vagrant-vmware-utility/version/version.go -Pattern 'VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+          if ($ref -like 'fork-utility-v*' -and $src -ne $v) { throw "tag version $v does not match version.go ($src)" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "Building version $v"
+      - name: Build utility
+        shell: pwsh
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          go build -o bin\vagrant-vmware-utility.exe ./go_src/vagrant-vmware-utility
+          if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+      - name: Install WiX 3 binaries
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $existing = Get-Item "C:\Program Files (x86)\WiX Toolset*" -ErrorAction SilentlyContinue
+          if ($existing) { "WiX already present: $($existing.FullName -join ', ')"; exit 0 }
+          $rel = Invoke-RestMethod 'https://api.github.com/repos/wixtoolset/wix3/releases/latest' -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'fork-utility-release' }
+          $asset = $rel.assets | Where-Object name -like '*binaries.zip' | Select-Object -First 1
+          if (-not $asset) { throw "WiX binaries asset not found in $($rel.tag_name)" }
+          "Downloading WiX $($rel.tag_name): $($asset.name)"
+          $zip = Join-Path $env:RUNNER_TEMP $asset.name
+          Invoke-WebRequest $asset.browser_download_url -OutFile $zip
+          if ($asset.digest) {
+            $expected = ($asset.digest -replace '^sha256:', '').ToLower()
+            $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+            if ($expected -ne $actual) { throw "WiX checksum mismatch" }
+            "WiX checksum OK"
+          }
+          $bin = "C:\Program Files (x86)\WiX Toolset v3\bin"
+          New-Item -ItemType Directory -Force $bin | Out-Null
+          Expand-Archive $zip -DestinationPath $bin -Force
+      - name: Build MSI
+        shell: powershell
+        run: |
+          .\package\bin\build-msi.ps1 -Version "${{ steps.ver.outputs.version }}" -UtilityPath bin\vagrant-vmware-utility.exe -Destination dist
+          # build-msi.ps1 leaves the session inside its temporary work directory
+          Set-Location $env:GITHUB_WORKSPACE
+          Copy-Item bin\vagrant-vmware-utility.exe "dist\vagrant-vmware-utility_${{ steps.ver.outputs.version }}_windows_amd64.exe"
+          Get-ChildItem dist | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } | Set-Content dist\SHA256SUMS -Encoding ascii
+          Get-Content dist\SHA256SUMS
+      - name: Create draft release
+        if: startsWith(github.ref, 'refs/tags/fork-utility-v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          gh release create "${{ github.ref_name }}" (Get-ChildItem dist -File).FullName `
+            --draft `
+            --title "Vagrant VMware Utility $v (fork build: VMware Workstation 26H1+ fix)" `
+            --notes-file .github/fork-release-notes.md
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
